@@ -1,0 +1,120 @@
+# 用 Docker 跑 harness。步骤见 docs/ip/deploy-docker.md，简单说：
+#
+#   cd rust
+#   cp ip.example.yaml ip.yaml        # 取消 auth_token_env: IP_TOKEN 的注释，按需改岗位、渠道、引擎
+#   cp deploy/env.example .env        # 填密钥
+#   docker compose run --rm ip check --config /srv/ip/ip.yaml
+#   docker compose up -d --build
+#
+# 团队上下文系统（tcms 服务）是可选的：在 .env 里写 COMPOSE_PROFILES=tcms 才起，步骤见 docs/ip/deploy-docker.md“团队上下文”。
+services:
+  # 存储用的 PostgreSQL（docs/ip/postgres-migration-plan.md）。团队上下文系统（tcms 服务）也连这一个，用自己的 schema。
+  # 不映射到主机端口，只有同一个 compose 网络里的容器连得到。
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?在 .env 里设 POSTGRES_PASSWORD}
+      # deploy/postgres-init/01-roles.sh 第一次启动时用它们建 ip_app、tcms_app 两个角色。
+      IP_DB_PASSWORD: ${IP_DB_PASSWORD:?在 .env 里设 IP_DB_PASSWORD}
+      TCMS_DB_PASSWORD: ${TCMS_DB_PASSWORD:-}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./deploy/postgres-init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ip"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 60s
+
+  ip:
+    build:
+      context: .
+      # macro-mcp/ 在 rust/ 之外，作为命名构建上下文传给 Dockerfile 里的 COPY --from=macro-mcp。
+      additional_contexts:
+        macro-mcp: ../macro-mcp
+      args:
+        INSTALL_CODEX: ${INSTALL_CODEX:-false}
+    image: intelligent-position:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      # 密码用 openssl rand -hex 24 生成，只有十六进制字符，直接放进连接串不用转义。
+      IP_DATABASE_URL: postgres://ip_app:${IP_DB_PASSWORD}@postgres:5432/ip
+    depends_on:
+      postgres:
+        condition: service_healthy
+      # 起了 tcms 时等它好了再起，启动时就能连上它的 MCP；没起时（没开 tcms 这个 profile）不管。
+      tcms:
+        condition: service_healthy
+        required: false
+    ports:
+      # 只给本机。要从别处访问控制台，放在 HTTPS 反向代理后面，或者用 ssh -L 转发。
+      - "127.0.0.1:7878:7878"
+    volumes:
+      - ./ip.yaml:/srv/ip/ip.yaml:ro
+      - ip-data:/srv/ip/data
+      - public-data:/srv/ip/examples/public-data
+    # 工具沙箱 bubblewrap 要在容器里建用户命名空间、挂新的 /proc，Docker 默认的限制不允许，需要放开这三项。
+    # 服务本身仍然以普通用户运行；不要改成 sandbox: { mode: none }，那样员工的 shell 命令能读到服务进程的环境变量（里面有密钥）。
+    security_opt:
+      - seccomp=unconfined
+      - apparmor=unconfined
+      - systempaths=unconfined
+    # 容器整体的资源上限（backlog E-15 第一步）。上面放开了三项限制，员工的 shell 命令在沙箱里仍然可以
+    # 不停 fork、吃内存、往 /tmp（tmpfs，算内存）写大文件；这几项让它们最多耗尽这个容器，不拖垮主机。
+    # 这是整个容器的兜底，服务进程和所有员工的命令共用这份额度，不是每条命令的上限。
+    # 默认值按 2 核 4 GB 的小主机取，在 .env 里设同名变量覆盖，怎么调见 docs/ip/deploy-docker.md“资源上限”。
+    # 进程（线程也算）总数。服务自己的线程、MCP 子进程、Codex 和员工命令都在里面。
+    pids_limit: ${IP_PIDS_LIMIT:-1024}
+    # 内存上限；memswap_limit 和它取同一个值，不让超出的部分换到 swap 上。
+    mem_limit: ${IP_MEM_LIMIT:-2g}
+    memswap_limit: ${IP_MEM_LIMIT:-2g}
+    # CPU 核数上限。不能大于主机的核数，否则容器起不来，所以默认取 1。
+    cpus: ${IP_CPUS:-1}
+    # 收到停止信号后，等正在进行的一轮做完再退出。
+    stop_grace_period: 60s
+
+  # 团队上下文系统（TCMS，docs/ip/team-context.md）。可选：.env 里写 COMPOSE_PROFILES=tcms 才起。
+  # 镜像直接从 TCMS 的公开仓库构建（TCMS_REF 选分支或标签）；TCMS_BUILD_CONTEXT 可以换成本机的一份源码。
+  # ip 服务在 compose 网络里用 http://tcms:7341/mcp 连它，每个岗位一个令牌（docker compose run --rm tcms token add ...）。
+  tcms:
+    profiles: [tcms]
+    build:
+      context: ${TCMS_BUILD_CONTEXT:-https://github.com/GgMacroFinance-dotcom/Team-context-management-system.git#${TCMS_REF:-main}}
+    image: tcms:latest
+    restart: unless-stopped
+    environment:
+      # 用 01-roles.sh 建的 tcms_app 角色（只能动 tcms schema），密码就是 .env 里的 TCMS_DB_PASSWORD。
+      TCMS_DATABASE_URL: postgres://tcms_app:${TCMS_DB_PASSWORD:-}@postgres:5432/ip
+      # 默认只接受 Host 是本机的请求（防 DNS 重绑定）；ip 服务连它时 Host 是 tcms，要写上。
+      TCMS_ALLOWED_HOSTS: tcms
+      # 审核页批准提议时，提交者的邮箱（名字是登录的人）。
+      TCMS_GIT_EMAIL: ${TCMS_GIT_EMAIL:-}
+      # 可选：上下文仓库推到自己的 git 远端，人也能在自己的克隆里改。不填 TCMS_REMOTE 时只在卷里提交。
+      # 说明在 .env 的示例（deploy/env.example）和 docs/ip/deploy-docker.md“团队上下文”第 8 步。
+      TCMS_REMOTE: ${TCMS_REMOTE:-}
+      TCMS_REMOTE_BRANCH: ${TCMS_REMOTE_BRANCH:-}
+      TCMS_GIT_TOKEN: ${TCMS_GIT_TOKEN:-}
+      TCMS_GIT_USERNAME: ${TCMS_GIT_USERNAME:-}
+      TCMS_SYNC_SECS: ${TCMS_SYNC_SECS:-60}
+      # 可选：远端推送通知（webhook）的密钥，配了以后人推上去马上同步（POST /hooks/push）。
+      TCMS_WEBHOOK_SECRET: ${TCMS_WEBHOOK_SECRET:-}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      # 审核页 http://127.0.0.1:7341/review，只给本机；远程主机上用 ssh -L 7341:127.0.0.1:7341 转发。
+      - "127.0.0.1:7341:7341"
+    volumes:
+      # 上下文仓库（git 里的 Markdown，是真相）。第一次启动时是空的，入口脚本 git init 一个。
+      - tcms-context:/var/lib/tcms/context
+    stop_grace_period: 30s
+
+volumes:
+  ip-data:
+  public-data:
+  pg-data:
+  tcms-context:

@@ -1,0 +1,53 @@
+[package]
+name = "ip-server"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+ip-connectors.workspace = true
+ip-core.workspace = true
+ip-mcp.workspace = true
+ip-data.workspace = true
+ip-engines.workspace = true
+ip-models.workspace = true
+ip-router.workspace = true
+ip-runtime.workspace = true
+ip-store.workspace = true
+ip-tools.workspace = true
+nix.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde-saphyr.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+thiserror.workspace = true
+tokio.workspace = true
+# 节点主动连总控的 `/node`（D-68）。
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+uuid.workspace = true
+# Web Push 的加密和签名（F-10）。和 rustls 用的是同一个 aws-lc-rs，同样的特性，不多编译东西。
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+base64 = "0.22"
+qrcode = { version = "0.14", default-features = false }
+regex.workspace = true
+sha2 = "0.11"
+# 人发的 PDF、Word 转成文字（D-56）。只在子进程里用（`attachment_text.rs`），解析坏文件出错也不拖垮主机。
+lopdf = { version = "0.42", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+roxmltree = "0.21"
+
+[dev-dependencies]
+ip-store = { workspace = true, features = ["testing"] }
+ip-connectors = { workspace = true, features = ["fake"] }
+rmcp.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true

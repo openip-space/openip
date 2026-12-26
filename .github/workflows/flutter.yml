@@ -1,0 +1,253 @@
+name: flutter
+
+# 各平台 App（apps/flutter，backlog F-13，docs/ip/apps-plan.md 第 9 节）。改了它、或者 Rust 导出的协议类型
+# （rust/web/src/types，App 的 wire.dart 从它生成，F-20）才跑检查，只用 Linux。
+# Linux、Android、Windows 的安装包只在手动触发或打 app-v* 标签时打（Windows 的 Actions 分钟数贵）；
+# 签名的 macOS 和 iPhone 包见 app-release.yml。
+on:
+  pull_request:
+    paths: ["apps/flutter/**", "rust/web/src/types/**", ".github/workflows/flutter.yml"]
+  push:
+    branches: [main]
+    paths: ["apps/flutter/**", "rust/web/src/types/**", ".github/workflows/flutter.yml"]
+    tags: ["app-v*"]
+  workflow_dispatch:
+    inputs:
+      build:
+        description: 安装包范围
+        type: choice
+        default: all
+        options: [all, apk, macos-preview]
+      release_tag:
+        description: 把安装包补挂到这个已有的 Release（只认 app-v 开头，如 app-v0.8.0）；留空不挂
+        type: string
+        default: ""
+
+concurrency:
+  group: flutter-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 升级 Flutter 时改这里，pubspec.yaml 的 sdk 约束跟着看一眼。
+  FLUTTER_VERSION: 3.47.9
+  # 项目运营的锁屏推送中转（D-35），打进安装包；没打的包没有锁屏推送。
+  IP_PUSH_RELAY: https://push.openip.tech
+
+defaults:
+  run:
+    working-directory: apps/flutter
+
+jobs:
+  check:
+    if: inputs.build != 'macos-preview'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Dependencies
+        run: flutter pub get --enforce-lockfile
+      - name: Format
+        run: dart format --output=none --set-exit-if-changed lib test tool integration_test
+      - name: Analyze
+        run: flutter analyze --fatal-infos
+      - name: Test
+        run: flutter test
+      - name: Dependency licenses
+        run: dart run tool/check_licenses.dart
+      # 协议类型从 Rust 生成（F-20）：rust/web/src/types 改了却没重新生成 wire.dart 时失败。
+      - name: Protocol types up to date
+        run: dart run tool/gen_protocol.dart --check
+      # 原生插件（安全存储、打开链接、托盘）的 C++ 代码也要编得过。托盘（F-17）要 appindicator。
+      - name: Install system libraries
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgtk-3-dev libsecret-1-dev libayatana-appindicator3-dev ninja-build
+      - name: Build Linux
+        run: flutter build linux --release
+
+  installers:
+    if: (github.event_name == 'workflow_dispatch' && inputs.build != 'macos-preview') || startsWith(github.ref, 'refs/tags/app-v')
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(inputs.build == 'apk' && '[{"os":"ubuntu-24.04","target":"apk","out":"build/dist/"}]' || '[{"os":"ubuntu-22.04","target":"linux","out":"build/dist/"},{"os":"ubuntu-24.04","target":"apk","out":"build/dist/"},{"os":"windows-latest","target":"windows","out":"build/windows/installer/"}]') }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write # 打标签时把安装包挂到 Release 上
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        if: matrix.target == 'apk'
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - name: Install system libraries
+        if: runner.os == 'Linux' && matrix.target == 'linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libgtk-3-dev libsecret-1-dev libayatana-appindicator3-dev ninja-build
+      - run: flutter pub get --enforce-lockfile
+      # Android：发布签名的密钥库从 secrets 解到临时目录（U-5）；没放 secret 时用调试签名，只打警告。
+      - name: Android release keystore
+        if: matrix.target == 'apk'
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::没有 ANDROID_KEYSTORE_B64，APK 用调试签名，不能当正式版发"
+          fi
+      # 锁屏推送（F-21）的 Firebase 配置和签名密码只给这一步。构建号每次递增，手机才认得出新版本。
+      - name: Build Android
+        if: matrix.target == 'apk'
+        env:
+          IP_FCM_APP_ID: ${{ secrets.IP_FCM_APP_ID }}
+          IP_FCM_API_KEY: ${{ secrets.IP_FCM_API_KEY }}
+          IP_FCM_PROJECT_ID: ${{ secrets.IP_FCM_PROJECT_ID }}
+          IP_FCM_SENDER_ID: ${{ secrets.IP_FCM_SENDER_ID }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          flutter build apk --release --build-number=${{ github.run_number }} --dart-define=IP_PUSH_RELAY="$IP_PUSH_RELAY"
+          rm -f "$RUNNER_TEMP/release.jks"
+      - name: Build Linux
+        if: matrix.target == 'linux'
+        run: flutter build linux --release --build-number=${{ github.run_number }}
+      # Linux 打成 tar.gz、APK 改个带版本的名字，都放进 build/dist 并附 sha256，标签时挂到 Release。
+      - name: Package Linux and Android
+        if: matrix.target != 'windows'
+        run: |
+          version=$(sed -n 's/^version:[[:space:]]*\([0-9.]*\).*/\1/p' pubspec.yaml)
+          name="IntelligentPosition-$version-${{ github.run_number }}"
+          mkdir -p build/dist
+          if [ "${{ matrix.target }}" = linux ]; then
+            tar -C build/linux/x64/release/bundle -czf "build/dist/$name-linux-x64.tar.gz" .
+          else
+            cp build/app/outputs/flutter-apk/app-release.apk "build/dist/$name.apk"
+          fi
+          cd build/dist && for f in *; do sha256sum "$f" > "$f.sha256"; done && ls -l
+      # Windows：0.8.0 先发未签名的安装包（维护者 2026-12-02 定），安装时 SmartScreen 会提示。
+      # VC++ 运行库按微软的可再发行条款随 App 放在同一目录（app-local），别人电脑上没装运行库也能打开。
+      - name: Build Windows
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          flutter build windows --release --build-number=${{ github.run_number }}
+          $release = "build/windows/x64/runner/Release"
+          foreach ($dll in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
+            Copy-Item "$env:WINDIR\System32\$dll" $release
+          }
+      - name: Windows installer
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path pubspec.yaml -Pattern '^version:\s*([0-9.]+)').Matches[0].Groups[1].Value
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress | Out-Null }
+          $out = "$PWD\build\windows\installer"
+          & $iscc "/DAppVersion=$version" "/DBuildNumber=${{ github.run_number }}" "/DSourceDir=$PWD\build\windows\x64\runner\Release" "/DOutputDir=$out" windows\installer\ip_app.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem $out -Filter *.exe | ForEach-Object {
+            "$((Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)" | Out-File -Encoding ascii "$($_.FullName).sha256"
+          }
+          Get-ChildItem $out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ip-app-${{ matrix.os }}-${{ strategy.job-index }}
+          path: apps/flutter/${{ matrix.out }}
+          if-no-files-found: error
+      # 打标签时把安装包挂到同名 Release 上；Release 还没有就建草稿（几个 job 和 app-release.yml 可能同时在建，建失败就再查一次）。
+      # 手动触发时填了 release_tag，就补挂到那个已有的 Release（比如标签打得早、当时还没有这个平台的包）；不新建 Release。
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/app-v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+            gh release view "$tag" > /dev/null 2>&1 ||
+              gh release create "$tag" --draft --verify-tag --title "$tag" --notes "草稿，发布说明待补。" ||
+              gh release view "$tag" > /dev/null
+          else
+            tag="$RELEASE_TAG"
+            case "$tag" in
+              app-v*) ;;
+              *) echo "release_tag 只认 app-v 开头的标签：$tag" >&2; exit 1 ;;
+            esac
+            gh release view "$tag" > /dev/null
+          fi
+          gh release upload "$tag" ${{ matrix.out }}* --clobber
+
+  macos-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.build == 'macos-preview'
+    runs-on: macos-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+      - run: flutter pub get --enforce-lockfile
+      - name: Build macOS test host
+        run: flutter build macos --debug --no-pub
+      - name: Test first launch and saved window frame
+        run: |
+          xcodebuild test -workspace macos/Runner.xcworkspace -scheme Runner \
+            -configuration Debug -destination "platform=macOS,arch=$(uname -m)" \
+            -parallel-testing-enabled NO -resultBundlePath "$RUNNER_TEMP/window.xcresult" \
+            -only-testing:RunnerTests/RunnerTests/testFirstLaunchFitsVisibleScreen \
+            -only-testing:RunnerTests/RunnerTests/testRestoresSavedSizeAndPosition
+          xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/window.xcresult" > "$RUNNER_TEMP/window-tests.json"
+          python3 - "$RUNNER_TEMP/window-tests.json" <<'PY'
+          import json, sys
+          def cases(nodes):
+              for node in nodes:
+                  if node.get("nodeType") == "Test Case":
+                      yield node["name"].removesuffix("()"), node["result"]
+                  yield from cases(node.get("children", []))
+          with open(sys.argv[1]) as report:
+              results = dict(cases(json.load(report)["testNodes"]))
+          print(results)
+          if results != {"testFirstLaunchFitsVisibleScreen": "Passed", "testRestoresSavedSizeAndPosition": "Passed"}:
+              sys.exit("Expected both AppKit window tests to pass")
+          PY
+      - name: Build macOS release
+        run: flutter build macos --release --no-pub
+      - name: Create and verify disk image
+        run: |
+          app="build/macos/Build/Products/Release/intelligent-position.app"
+          executable="$app/Contents/MacOS/intelligent-position"
+          file "$executable"
+          lipo -archs "$executable"
+          codesign --verify --deep --strict "$app"
+          stage="$(mktemp -d)"
+          ditto "$app" "$stage/intelligent-position.app"
+          ln -s /Applications "$stage/Applications"
+          mkdir -p build/preview
+          image="build/preview/Intelligent-Position-${GITHUB_SHA:0:8}.dmg"
+          hdiutil create -volname "Intelligent Position" -srcfolder "$stage" -format UDZO "$image"
+          hdiutil verify "$image"
+          (cd build/preview && shasum -a 256 *.dmg > SHA256SUMS)
+          cat build/preview/SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Intelligent-Position-macOS-${{ github.sha }}
+          path: apps/flutter/build/preview/
+          compression-level: 0
+          retention-days: 30
+          if-no-files-found: error

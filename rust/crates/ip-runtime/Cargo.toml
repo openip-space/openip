@@ -1,0 +1,34 @@
+[package]
+name = "ip-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# 图片附件交给模型时编成 data: 地址（D-51）。和 ip-server 用同一个版本。
+base64 = "0.22"
+ip-core.workspace = true
+ip-models.workspace = true
+ip-store.workspace = true
+ip-mcp.workspace = true
+ip-data.workspace = true
+ip-tools.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+ts-rs.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ip-store = { workspace = true, features = ["testing"] }
+# 测试里起一个假的团队上下文服务（MCP 服务器）。
+rmcp.workspace = true
+tempfile = "3"
+
+[lints]
+workspace = true
